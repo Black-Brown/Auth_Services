@@ -1,0 +1,15 @@
+use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+
+pub async fn connect_database() -> SqlitePool {
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL no esta configurada");
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(5)
+        .connect(&database_url)
+        .await
+        .expect("Error al Conectar con SQLite");
+
+    println!("Conexion Establecida");
+
+    pool
+}
