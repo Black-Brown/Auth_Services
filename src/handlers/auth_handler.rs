@@ -1,7 +1,5 @@
-use argon2::password_hash;
 use axum::{Extension, Json, http::StatusCode};
 
-use jsonwebtoken::crypto::verify;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
