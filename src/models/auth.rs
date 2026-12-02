@@ -24,3 +24,9 @@ pub struct LoginResponse {
     pub message: String,
     pub token: String,
 }
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateProfileRequest {
+    pub username: Option<String>,
+    pub email: Option<String>,
+}
