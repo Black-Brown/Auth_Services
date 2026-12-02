@@ -1,15 +1,19 @@
 use axum::{Extension, Json, http::StatusCode};
 
+use chrono::{Duration, Utc};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::{
     auth::{
         hash::{hash_password, verify_password},
+        password_reset::{generate_reset_token, hash_reset_token},
         token::create_token,
     },
     config::AuthConfig,
-    models::auth::{LoginRequest, LoginResponse, RegisterRequest, RegisterResponse},
+    models::auth::{
+        ForgotPasswordRequest, LoginRequest, LoginResponse, RegisterRequest, RegisterResponse,
+    },
 };
 
 pub async fn register_handler(
@@ -95,4 +99,97 @@ pub async fn login_handler(
         message: "Inicio de sesion exitoso".to_string(),
         token,
     }))
+}
+
+pub async fn forgot_password(
+    Extension(pool): Extension<SqlitePool>,
+    Json(payload): Json<ForgotPasswordRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let email = payload.email.trim().to_lowercase();
+
+    let user = sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE email = ?")
+        .bind(&email)
+        .fetch_optional(&pool)
+        .await;
+
+    let user_id = match user {
+        Ok(Some(id)) => {
+            println!("Usuario encontrado. Generando recuperación...");
+            id
+        }
+
+        Ok(None) => {
+            println!("Solicitud de recuperación: correo no encontrado.");
+
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "message": "Si el correo está registrado, recibirás instrucciones para restablecer tu contraseña."
+                })),
+            );
+        }
+
+        Err(error) => {
+            eprintln!("Error buscando usuario: {error}");
+
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "message": "Error interno del servidor"
+                })),
+            );
+        }
+    };
+    let token = generate_reset_token();
+    let token_hash = hash_reset_token(&token);
+
+    let expires_at = (Utc::now() + Duration::hours(1)).to_rfc3339();
+
+    if let Err(error) = sqlx::query("DELETE FROM password_resets WHERE user_id = ?")
+        .bind(&user_id)
+        .execute(&pool)
+        .await
+    {
+        eprint!("Error eliminando token de restablecimiento de contraseña existente: {error}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "message": "Error interno del servidor"
+            })),
+        );
+    }
+
+    let reset_id = Uuid::new_v4().to_string();
+
+    if let Err(error) = sqlx::query(
+        "INSERT INTO password_resets (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(&reset_id)
+    .bind(&user_id)
+    .bind(&token_hash)
+    .bind(&expires_at)
+    .execute(&pool)
+    .await
+    {
+        eprint!("Error insertando token de restablecimiento de contraseña: {error}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "message": "Error interno del servidor"
+            })),
+        );
+    }
+
+    let reset_link = format!("https://localhost:8080/reset-password?token={}", token);
+
+    println!("\n========== PASSWORD RESET ==========");
+    println!("{reset_link}");
+    println!("====================================\n");
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "message": "Si el correo está registrado, recibirás instrucciones para recuperar tu contraseña."
+        })),
+    )
 }

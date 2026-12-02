@@ -30,3 +30,8 @@ pub struct UpdateProfileRequest {
     pub username: Option<String>,
     pub email: Option<String>,
 }
+
+#[derive(Debug, Deserialize)]
+pub struct ForgotPasswordRequest {
+    pub email: String,
+}
