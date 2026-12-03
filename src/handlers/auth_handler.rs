@@ -13,6 +13,7 @@ use crate::{
     config::AuthConfig,
     models::auth::{
         ForgotPasswordRequest, LoginRequest, LoginResponse, RegisterRequest, RegisterResponse,
+        ResetPasswordRequest,
     },
 };
 
@@ -145,7 +146,7 @@ pub async fn forgot_password(
 
     let expires_at = (Utc::now() + Duration::hours(1)).to_rfc3339();
 
-    if let Err(error) = sqlx::query("DELETE FROM password_resets WHERE user_id = ?")
+    if let Err(error) = sqlx::query("DELETE FROM password_reset WHERE user_id = ?")
         .bind(&user_id)
         .execute(&pool)
         .await
@@ -162,7 +163,7 @@ pub async fn forgot_password(
     let reset_id = Uuid::new_v4().to_string();
 
     if let Err(error) = sqlx::query(
-        "INSERT INTO password_resets (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO password_reset (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, ?)",
     )
     .bind(&reset_id)
     .bind(&user_id)
@@ -180,7 +181,7 @@ pub async fn forgot_password(
         );
     }
 
-    let reset_link = format!("https://localhost:8080/reset-password?token={}", token);
+    let reset_link = format!("http://localhost:8080/reset-password?token={}", token);
 
     println!("\n========== PASSWORD RESET ==========");
     println!("{reset_link}");
@@ -190,6 +191,182 @@ pub async fn forgot_password(
         StatusCode::OK,
         Json(serde_json::json!({
             "message": "Si el correo está registrado, recibirás instrucciones para recuperar tu contraseña."
+        })),
+    )
+}
+
+#[axum::debug_handler]
+pub async fn reset_password(
+    Extension(pool): Extension<SqlitePool>,
+    Json(payload): Json<ResetPasswordRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    // 1. Calcular el hash del token recibido
+    let token_hash = hash_reset_token(&payload.token);
+
+    // 2. Buscar el token en la base de datos
+    let reset = sqlx::query_as::<_, (String, String, String, Option<String>)>(
+        "SELECT id, user_id, expires_at, used_at
+         FROM password_reset
+         WHERE token_hash = ?",
+    )
+    .bind(&token_hash)
+    .fetch_optional(&pool)
+    .await;
+
+    let (reset_id, user_id, expires_at, used_at) = match reset {
+        Ok(Some(data)) => data,
+        Ok(None) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "message": "Token inválido o expirado"
+                })),
+            );
+        }
+        Err(error) => {
+            eprintln!("Error buscando token: {error}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "message": "Error interno del servidor"
+                })),
+            );
+        }
+    };
+
+    // 3. Comprobar si el token ya fue utilizado
+    if used_at.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "message": "Este token ya fue utilizado"
+            })),
+        );
+    }
+
+    // 4. Comprobar la expiración
+    let expiration = match chrono::DateTime::parse_from_rfc3339(&expires_at) {
+        Ok(date) => date.with_timezone(&Utc),
+        Err(error) => {
+            eprintln!("Error leyendo fecha de expiración: {error}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "message": "Error interno del servidor"
+                })),
+            );
+        }
+    };
+
+    if expiration <= Utc::now() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "message": "El token ha expirado"
+            })),
+        );
+    }
+
+    // 5. Generar el nuevo hash de contraseña con Argon2
+    let password = payload.new_password;
+
+    let password_hash = match tokio::task::spawn_blocking(move || hash_password(&password)).await {
+        Ok(Ok(hash)) => hash,
+        _ => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "message": "Error generando la nueva contraseña"
+                })),
+            );
+        }
+    };
+
+    // 6. Actualizar la contraseña e invalidar el token
+    let mut tx = match pool.begin().await {
+        Ok(tx) => tx,
+        Err(error) => {
+            eprintln!("Error iniciando transacción: {error}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "message": "Error interno del servidor"
+                })),
+            );
+        }
+    };
+
+    let token_used = sqlx::query(
+        "UPDATE password_reset
+         SET used_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND used_at IS NULL",
+    )
+    .bind(&reset_id)
+    .execute(&mut *tx)
+    .await;
+
+    match token_used {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "message": "Este token ya fue utilizado"
+                })),
+            );
+        }
+        Err(error) => {
+            eprintln!("Error invalidando token: {error}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "message": "Error interno del servidor"
+                })),
+            );
+        }
+    }
+
+    let update_user = sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+        .bind(&password_hash)
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await;
+
+    match update_user {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "message": "No se pudo actualizar el usuario"
+                })),
+            );
+        }
+        Err(error) => {
+            eprintln!("Error actualizando contraseña: {error}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "message": "Error interno del servidor"
+                })),
+            );
+        }
+    }
+
+    if let Err(error) = tx.commit().await {
+        eprintln!("Error confirmando transacción: {error}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "message": "Error interno del servidor"
+            })),
+        );
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "message": "Contraseña actualizada correctamente"
         })),
     )
 }

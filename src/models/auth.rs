@@ -35,3 +35,9 @@ pub struct UpdateProfileRequest {
 pub struct ForgotPasswordRequest {
     pub email: String,
 }
+
+#[derive(Debug, Deserialize)]
+pub struct ResetPasswordRequest {
+    pub token: String,
+    pub new_password: String,
+}

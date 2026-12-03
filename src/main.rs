@@ -11,7 +11,7 @@ mod handlers;
 mod models;
 
 use config::AuthConfig;
-use handlers::auth_handler::{forgot_password, login_handler, register_handler};
+use handlers::auth_handler::{forgot_password, login_handler, register_handler, reset_password};
 use handlers::hash_handler::test_registered_password;
 use handlers::user_handler::{get_current_user, update_profile};
 
@@ -47,6 +47,7 @@ async fn main() {
         .route("/api/auth/register", post(register_handler))
         .route("/api/auth/login", post(login_handler))
         .route("/api/auth/forgot-password", post(forgot_password))
+        .route("/api/auth/reset-password", post(reset_password))
         .route("/api/users/me", get(get_current_user).put(update_profile))
         .route("/api/test-password", post(test_registered_password))
         .layer(Extension(pool))
